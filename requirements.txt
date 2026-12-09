@@ -1,0 +1,10 @@
+
+streamlit
+streamlit-webrtc
+opencv-python-headless
+ultralytics
+numpy
+pandas
+matplotlib
+pyttsx3
+av
