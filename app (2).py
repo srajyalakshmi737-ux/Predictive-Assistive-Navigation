@@ -5,7 +5,6 @@ import cv2
 import time
 import queue
 import threading
-import pyttsx3
 import csv
 import os
 
@@ -39,7 +38,6 @@ LOG_COLUMNS = [
 ]
 
 
-# Create CSV file with headings if it does not exist
 def initialize_log():
     with LOG_LOCK:
         if not os.path.exists(LOG_FILE):
@@ -69,15 +67,19 @@ class NavigationProcessor(VideoProcessorBase):
         self.last_frame_time = time.time()
         self.fps = 0
 
-        self.voice_thread = threading.Thread(
-            target=self.voice_worker,
-            daemon=True
-        )
-        self.voice_thread.start()
+        # Windows voice only. Cloud Linux does not have
+        # access to the visitor's speaker through pyttsx3.
+        if os.name == "nt":
+            self.voice_thread = threading.Thread(
+                target=self.voice_worker,
+                daemon=True
+            )
+            self.voice_thread.start()
 
-    # Voice alert system
     def voice_worker(self):
         try:
+            import pyttsx3
+
             engine = pyttsx3.init("sapi5")
             engine.setProperty("rate", 160)
 
@@ -94,18 +96,21 @@ class NavigationProcessor(VideoProcessorBase):
             print("Voice error:", error)
 
     def speak(self, message):
-        if self.voice_queue.empty():
+        if os.name == "nt" and self.voice_queue.empty():
             self.voice_queue.put(message)
 
-    # Save experimental records
     def save_record(
-        self, track_id, name, confidence,
-        risk, direction, movement, ttc
+        self,
+        track_id,
+        name,
+        confidence,
+        risk,
+        direction,
+        movement,
+        ttc
     ):
-
         current_time = time.time()
 
-        # Log each tracked object at most once per second
         if current_time - self.last_logged_time.get(track_id, 0) < 1:
             return
 
@@ -115,9 +120,7 @@ class NavigationProcessor(VideoProcessorBase):
             "%Y-%m-%d %H:%M:%S"
         )
 
-        ttc_value = (
-            round(ttc, 2) if ttc is not None else ""
-        )
+        ttc_value = round(ttc, 2) if ttc is not None else ""
 
         row = [
             timestamp,
@@ -133,12 +136,7 @@ class NavigationProcessor(VideoProcessorBase):
 
         try:
             with LOG_LOCK:
-                with open(
-                    LOG_FILE,
-                    "a",
-                    newline=""
-                ) as file:
-
+                with open(LOG_FILE, "a", newline="") as file:
                     writer = csv.writer(file)
                     writer.writerow(row)
 
@@ -170,13 +168,33 @@ class NavigationProcessor(VideoProcessorBase):
             2
         )
 
-        results = model.track(
-            image,
-            persist=True,
-            tracker="bytetrack.yaml",
-            conf=0.50,
-            verbose=False
-        )
+        try:
+            results = model.track(
+                image,
+                persist=True,
+                tracker="bytetrack.yaml",
+                conf=0.35,
+                verbose=False,
+                device="cpu"
+            )
+
+        except Exception as error:
+            print("YOLO detection error:", error)
+
+            cv2.putText(
+                image,
+                "Detection error - check server logs",
+                (20, 70),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 0, 255),
+                2
+            )
+
+            return av.VideoFrame.from_ndarray(
+                image,
+                format="bgr24"
+            )
 
         current_objects = {}
         alerts = []
@@ -186,10 +204,15 @@ class NavigationProcessor(VideoProcessorBase):
             if result.boxes is None:
                 continue
 
-            for box in result.boxes:
+            for box_index, box in enumerate(result.boxes):
 
-                if box.id is None:
-                    continue
+                # Do not skip detections without tracking IDs.
+                if box.id is not None:
+                    track_id = int(box.id[0])
+                    has_track_id = True
+                else:
+                    track_id = -(box_index + 1)
+                    has_track_id = False
 
                 x1, y1, x2, y2 = map(
                     int,
@@ -199,7 +222,6 @@ class NavigationProcessor(VideoProcessorBase):
                 confidence = float(box.conf[0])
                 class_id = int(box.cls[0])
                 name = model.names[class_id]
-                track_id = int(box.id[0])
 
                 center_x = (x1 + x2) // 2
                 box_height = y2 - y1
@@ -213,10 +235,14 @@ class NavigationProcessor(VideoProcessorBase):
                     direction = "CENTER"
 
                 # Movement and approximate TTC
-                previous = self.previous_objects.get(track_id)
-
                 movement = "MONITORING"
                 ttc = None
+
+                previous = (
+                    self.previous_objects.get(track_id)
+                    if has_track_id
+                    else None
+                )
 
                 if previous is not None:
 
@@ -226,35 +252,27 @@ class NavigationProcessor(VideoProcessorBase):
 
                     if time_difference > 0:
 
-                        height_change = (
-                            box_height - previous_height
-                        )
+                        height_change = box_height - previous_height
 
-                        growth_rate = (
-                            height_change / time_difference
-                        )
+                        growth_rate = height_change / time_difference
 
                         if growth_rate > 2:
-
                             movement = "APPROACHING"
-
                             ttc = box_height / growth_rate
 
                         elif growth_rate < -2:
-
                             movement = "MOVING AWAY"
 
                         else:
-
                             movement = "STATIONARY"
 
-                current_objects[track_id] = (
-                    box_height,
-                    current_time
-                )
+                if has_track_id:
+                    current_objects[track_id] = (
+                        box_height,
+                        current_time
+                    )
 
-                                # Improved heuristic risk classification
-
+                # Heuristic risk classification
                 if not (left <= center_x <= right):
                     risk = "LOW"
                     color = (0, 255, 0)
@@ -282,7 +300,6 @@ class NavigationProcessor(VideoProcessorBase):
                     risk = "LOW"
                     color = (0, 255, 0)
 
-
                 # Save experimental data
                 self.save_record(
                     track_id,
@@ -294,18 +311,19 @@ class NavigationProcessor(VideoProcessorBase):
                     ttc
                 )
 
-                # Display information
-                label = (
-                    f"ID:{track_id} {name} "
-                    f"{confidence * 100:.0f}% | {risk}"
-                )
-
+                # Display bounding box
                 cv2.rectangle(
                     image,
                     (x1, y1),
                     (x2, y2),
                     color,
                     2
+                )
+
+                # Object name and confidence
+                label = (
+                    f"ID:{track_id} {name} "
+                    f"{confidence * 100:.0f}% | {risk}"
                 )
 
                 cv2.putText(
@@ -318,6 +336,7 @@ class NavigationProcessor(VideoProcessorBase):
                     2
                 )
 
+                # Direction and movement
                 cv2.putText(
                     image,
                     f"{direction} | {movement}",
@@ -328,6 +347,7 @@ class NavigationProcessor(VideoProcessorBase):
                     2
                 )
 
+                # Approximate TTC
                 ttc_text = (
                     f"TTC: {ttc:.1f}s"
                     if ttc is not None
@@ -356,8 +376,8 @@ class NavigationProcessor(VideoProcessorBase):
 
         self.previous_objects = current_objects
 
-        # Voice alerts
-        if alerts:
+        # Voice alerts on Windows
+        if alerts and os.name == "nt":
 
             alerts.sort(
                 key=lambda item: (
@@ -370,21 +390,18 @@ class NavigationProcessor(VideoProcessorBase):
             if current_time - self.last_alert_time >= 5:
 
                 if risk == "HIGH":
-
                     message = (
                         f"Warning! {name} detected "
                         f"very close on your {direction.lower()}."
                     )
 
                 elif movement == "APPROACHING":
-
                     message = (
                         f"Caution! {name} approaching "
                         f"from your {direction.lower()}."
                     )
 
                 else:
-
                     message = (
                         f"Caution! {name} detected "
                         f"on your {direction.lower()}."
@@ -409,7 +426,7 @@ class NavigationProcessor(VideoProcessorBase):
         )
 
 
-# Website
+# Website interface
 st.title("Predictive Assistive Navigation")
 
 st.subheader(
@@ -419,6 +436,12 @@ st.subheader(
 st.write(
     "Real-time object detection, tracking, movement estimation, "
     "approximate TTC, risk assessment and voice alerts."
+)
+
+st.info(
+    "Cloud version: camera and visual detection are supported. "
+    "Server-side pyttsx3 voice alerts are available only when "
+    "running on Windows locally."
 )
 
 st.divider()
@@ -455,12 +478,15 @@ if os.path.exists(LOG_FILE):
         st.metric("Total Logged Records", len(data))
 
         if not data.empty:
+
             st.dataframe(
                 data.tail(10),
                 use_container_width=True
             )
 
-            csv_data = data.to_csv(index=False).encode("utf-8")
+            csv_data = data.to_csv(
+                index=False
+            ).encode("utf-8")
 
             st.download_button(
                 "Download Experimental CSV",
