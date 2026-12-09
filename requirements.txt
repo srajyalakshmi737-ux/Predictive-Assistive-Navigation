@@ -6,5 +6,5 @@ ultralytics
 numpy
 pandas
 matplotlib
-pyttsx3
 av
+
