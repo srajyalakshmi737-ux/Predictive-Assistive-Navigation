@@ -8,6 +8,7 @@ pandas
 matplotlib
 av
 pyttsx3
+lap==0.5.12
 
 
 
