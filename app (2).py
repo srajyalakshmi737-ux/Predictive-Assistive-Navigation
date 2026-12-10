@@ -3,10 +3,9 @@ import streamlit as st
 import av
 import cv2
 import time
-import queue
-import threading
 import csv
 import os
+import threading
 
 from datetime import datetime
 from ultralytics import YOLO
@@ -15,6 +14,8 @@ from streamlit_webrtc import (
     WebRtcMode,
     VideoProcessorBase
 )
+
+# ---------------- PAGE SETTINGS ----------------
 
 st.set_page_config(
     page_title="Predictive Assistive Navigation",
@@ -37,6 +38,7 @@ LOG_COLUMNS = [
     "FPS"
 ]
 
+# ---------------- CSV INITIALIZATION ----------------
 
 def initialize_log():
     with LOG_LOCK:
@@ -45,59 +47,33 @@ def initialize_log():
                 writer = csv.writer(file)
                 writer.writerow(LOG_COLUMNS)
 
-
 initialize_log()
 
+# ---------------- LOAD YOLO MODEL ----------------
 
 @st.cache_resource
 def load_model():
+    import torch
+    torch.set_num_threads(2)
     return YOLO("yolov8n.pt")
-
 
 model = load_model()
 
+# ---------------- VIDEO PROCESSOR ----------------
 
 class NavigationProcessor(VideoProcessorBase):
 
     def __init__(self):
-        self.voice_queue = queue.Queue()
-        self.last_alert_time = 0
+
         self.previous_objects = {}
         self.last_logged_time = {}
         self.last_frame_time = time.time()
         self.fps = 0
 
-        # Windows voice only. Cloud Linux does not have
-        # access to the visitor's speaker through pyttsx3.
-        if os.name == "nt":
-            self.voice_thread = threading.Thread(
-                target=self.voice_worker,
-                daemon=True
-            )
-            self.voice_thread.start()
+        self.frame_count = 0
+        self.last_output = None
 
-    def voice_worker(self):
-        try:
-            import pyttsx3
-
-            engine = pyttsx3.init("sapi5")
-            engine.setProperty("rate", 160)
-
-            while True:
-                message = self.voice_queue.get()
-
-                if message is None:
-                    break
-
-                engine.say(message)
-                engine.runAndWait()
-
-        except Exception as error:
-            print("Voice error:", error)
-
-    def speak(self, message):
-        if os.name == "nt" and self.voice_queue.empty():
-            self.voice_queue.put(message)
+    # ---------------- SAVE CSV RECORD ----------------
 
     def save_record(
         self,
@@ -109,6 +85,7 @@ class NavigationProcessor(VideoProcessorBase):
         movement,
         ttc
     ):
+
         current_time = time.time()
 
         if current_time - self.last_logged_time.get(track_id, 0) < 1:
@@ -116,21 +93,15 @@ class NavigationProcessor(VideoProcessorBase):
 
         self.last_logged_time[track_id] = current_time
 
-        timestamp = datetime.now().strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-
-        ttc_value = round(ttc, 2) if ttc is not None else ""
-
         row = [
-            timestamp,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             track_id,
             name,
             round(confidence * 100, 2),
             risk,
             direction,
             movement,
-            ttc_value,
+            round(ttc, 2) if ttc is not None else "",
             round(self.fps, 2)
         ]
 
@@ -141,15 +112,18 @@ class NavigationProcessor(VideoProcessorBase):
                     writer.writerow(row)
 
         except Exception as error:
-            print("CSV logging error:", error)
+            print("CSV error:", error)
+
+    # ---------------- PROCESS VIDEO FRAME ----------------
 
     def recv(self, frame):
 
         image = frame.to_ndarray(format="bgr24")
 
-        height, width, _ = image.shape
+        original_height, original_width = image.shape[:2]
 
         current_time = time.time()
+
         elapsed = current_time - self.last_frame_time
 
         if elapsed > 0:
@@ -157,47 +131,84 @@ class NavigationProcessor(VideoProcessorBase):
 
         self.last_frame_time = current_time
 
+        self.frame_count += 1
+
+        # Process only every second frame to reduce CPU load.
+        # Return the previous processed image between detections.
+
+        if self.frame_count % 2 != 0 and self.last_output is not None:
+            return av.VideoFrame.from_ndarray(
+                self.last_output.copy(),
+                format="bgr24"
+            )
+
+        # Resize image for faster cloud processing.
+
+        target_width = 480
+
+        scale = target_width / original_width
+
+        target_height = int(original_height * scale)
+
+        small_image = cv2.resize(
+            image,
+            (target_width, target_height)
+        )
+
+        height, width = small_image.shape[:2]
+
         left = int(width * 0.30)
         right = int(width * 0.70)
 
         cv2.rectangle(
-            image,
+            small_image,
             (left, 0),
             (right, height),
             (255, 255, 0),
             2
         )
 
+        # ---------------- YOLO DETECTION ----------------
+
         try:
+
             results = model.track(
-                image,
+                small_image,
                 persist=True,
                 tracker="bytetrack.yaml",
-                conf=0.35,
+                conf=0.40,
+                imgsz=320,
                 verbose=False,
                 device="cpu"
             )
 
         except Exception as error:
-            print("YOLO detection error:", error)
+
+            print("Detection error:", error)
 
             cv2.putText(
-                image,
-                "Detection error - check server logs",
-                (20, 70),
+                small_image,
+                "YOLO processing error",
+                (15, 60),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
                 (0, 0, 255),
                 2
             )
 
+            self.last_output = cv2.resize(
+                small_image,
+                (original_width, original_height)
+            )
+
             return av.VideoFrame.from_ndarray(
-                image,
+                self.last_output,
                 format="bgr24"
             )
 
         current_objects = {}
-        alerts = []
+
+        # ---------------- PROCESS DETECTIONS ----------------
 
         for result in results:
 
@@ -206,7 +217,6 @@ class NavigationProcessor(VideoProcessorBase):
 
             for box_index, box in enumerate(result.boxes):
 
-                # Do not skip detections without tracking IDs.
                 if box.id is not None:
                     track_id = int(box.id[0])
                     has_track_id = True
@@ -220,22 +230,30 @@ class NavigationProcessor(VideoProcessorBase):
                 )
 
                 confidence = float(box.conf[0])
+
                 class_id = int(box.cls[0])
+
                 name = model.names[class_id]
 
                 center_x = (x1 + x2) // 2
+
                 box_height = y2 - y1
 
-                # Direction
+                # ---------------- DIRECTION ----------------
+
                 if center_x < width * 0.40:
                     direction = "LEFT"
+
                 elif center_x > width * 0.60:
                     direction = "RIGHT"
+
                 else:
                     direction = "CENTER"
 
-                # Movement and approximate TTC
+                # ---------------- MOVEMENT AND TTC ----------------
+
                 movement = "MONITORING"
+
                 ttc = None
 
                 previous = (
@@ -252,28 +270,39 @@ class NavigationProcessor(VideoProcessorBase):
 
                     if time_difference > 0:
 
-                        height_change = box_height - previous_height
+                        height_change = (
+                            box_height - previous_height
+                        )
 
-                        growth_rate = height_change / time_difference
+                        growth_rate = (
+                            height_change / time_difference
+                        )
 
                         if growth_rate > 2:
+
                             movement = "APPROACHING"
+
                             ttc = box_height / growth_rate
 
                         elif growth_rate < -2:
+
                             movement = "MOVING AWAY"
 
                         else:
+
                             movement = "STATIONARY"
 
                 if has_track_id:
+
                     current_objects[track_id] = (
                         box_height,
                         current_time
                     )
 
-                # Heuristic risk classification
+                # ---------------- RISK ASSESSMENT ----------------
+
                 if not (left <= center_x <= right):
+
                     risk = "LOW"
                     color = (0, 255, 0)
 
@@ -282,10 +311,12 @@ class NavigationProcessor(VideoProcessorBase):
                     and ttc is not None
                     and ttc <= 3
                 ):
+
                     risk = "HIGH"
                     color = (0, 0, 255)
 
                 elif box_height >= height * 0.65:
+
                     risk = "HIGH"
                     color = (0, 0, 255)
 
@@ -293,14 +324,17 @@ class NavigationProcessor(VideoProcessorBase):
                     box_height >= height * 0.35
                     or movement == "APPROACHING"
                 ):
+
                     risk = "MEDIUM"
                     color = (0, 165, 255)
 
                 else:
+
                     risk = "LOW"
                     color = (0, 255, 0)
 
-                # Save experimental data
+                # ---------------- SAVE DATA ----------------
+
                 self.save_record(
                     track_id,
                     name,
@@ -311,23 +345,22 @@ class NavigationProcessor(VideoProcessorBase):
                     ttc
                 )
 
-                # Display bounding box
+                # ---------------- DRAW BOX ----------------
+
                 cv2.rectangle(
-                    image,
+                    small_image,
                     (x1, y1),
                     (x2, y2),
                     color,
                     2
                 )
 
-                # Object name and confidence
                 label = (
-                    f"ID:{track_id} {name} "
-                    f"{confidence * 100:.0f}% | {risk}"
+                    f"{name} {confidence * 100:.0f}% | {risk}"
                 )
 
                 cv2.putText(
-                    image,
+                    small_image,
                     label,
                     (x1, max(y1 - 10, 20)),
                     cv2.FONT_HERSHEY_SIMPLEX,
@@ -336,18 +369,16 @@ class NavigationProcessor(VideoProcessorBase):
                     2
                 )
 
-                # Direction and movement
                 cv2.putText(
-                    image,
+                    small_image,
                     f"{direction} | {movement}",
                     (x1, min(y2 + 20, height - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
+                    0.45,
                     color,
                     2
                 )
 
-                # Approximate TTC
                 ttc_text = (
                     f"TTC: {ttc:.1f}s"
                     if ttc is not None
@@ -355,78 +386,46 @@ class NavigationProcessor(VideoProcessorBase):
                 )
 
                 cv2.putText(
-                    image,
+                    small_image,
                     ttc_text,
                     (x1, min(y2 + 40, height - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
+                    0.45,
                     color,
                     2
                 )
 
-                if risk in ["HIGH", "MEDIUM"]:
-                    alerts.append(
-                        (
-                            risk,
-                            name,
-                            direction,
-                            movement
-                        )
-                    )
-
         self.previous_objects = current_objects
 
-        # Voice alerts on Windows
-        if alerts and os.name == "nt":
-
-            alerts.sort(
-                key=lambda item: (
-                    0 if item[0] == "HIGH" else 1
-                )
-            )
-
-            risk, name, direction, movement = alerts[0]
-
-            if current_time - self.last_alert_time >= 5:
-
-                if risk == "HIGH":
-                    message = (
-                        f"Warning! {name} detected "
-                        f"very close on your {direction.lower()}."
-                    )
-
-                elif movement == "APPROACHING":
-                    message = (
-                        f"Caution! {name} approaching "
-                        f"from your {direction.lower()}."
-                    )
-
-                else:
-                    message = (
-                        f"Caution! {name} detected "
-                        f"on your {direction.lower()}."
-                    )
-
-                self.speak(message)
-                self.last_alert_time = current_time
+        # ---------------- FPS DISPLAY ----------------
 
         cv2.putText(
-            image,
+            small_image,
             f"FPS: {self.fps:.1f}",
-            (20, 35),
+            (15, 30),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            0.7,
             (255, 255, 255),
             2
         )
 
+        # Resize back to camera frame dimensions.
+
+        output = cv2.resize(
+            small_image,
+            (original_width, original_height)
+        )
+
+        self.last_output = output.copy()
+
         return av.VideoFrame.from_ndarray(
-            image,
+            output,
             format="bgr24"
         )
 
 
-# Website interface
+# ---------------- WEBSITE INTERFACE ----------------
+
 st.title("Predictive Assistive Navigation")
 
 st.subheader(
@@ -435,13 +434,18 @@ st.subheader(
 
 st.write(
     "Real-time object detection, tracking, movement estimation, "
-    "approximate TTC, risk assessment and voice alerts."
+    "approximate TTC and heuristic risk assessment."
 )
 
 st.info(
-    "Cloud version: camera and visual detection are supported. "
-    "Server-side pyttsx3 voice alerts are available only when "
-    "running on Windows locally."
+    "Cloud processing uses a reduced image size to help improve "
+    "camera performance. Browser-based voice alerts are not "
+    "included in this cloud version."
+)
+
+st.warning(
+    "This is an experimental research prototype, not a safe "
+    "navigation device. Always use a white cane or guide dog."
 )
 
 st.divider()
@@ -461,21 +465,26 @@ webrtc_streamer(
 
 st.divider()
 
+# ---------------- EXPERIMENTAL DATA ----------------
+
 st.header("Experimental Data Logging")
 
 st.write(
-    "Detection records are automatically saved "
-    "in website_evaluation_log.csv."
+    "Detection records are saved in website_evaluation_log.csv."
 )
 
 if os.path.exists(LOG_FILE):
 
     try:
+
         with LOG_LOCK:
             import pandas as pd
             data = pd.read_csv(LOG_FILE)
 
-        st.metric("Total Logged Records", len(data))
+        st.metric(
+            "Total Logged Records",
+            len(data)
+        )
 
         if not data.empty:
 
@@ -496,7 +505,10 @@ if os.path.exists(LOG_FILE):
             )
 
     except Exception as error:
-        st.error(f"Could not read CSV: {error}")
+
+        st.error(
+            f"Could not read CSV: {error}"
+        )
 
 st.divider()
 
@@ -508,9 +520,13 @@ col1.metric("Average Confidence", "76.38%")
 col2.metric("Average FPS", "13.45")
 col3.metric("Previous Detection Records", "81")
 
+st.caption(
+    "The displayed previous results are from an earlier experiment "
+    "and are not live performance measurements."
+)
+
 st.warning(
-    "Research prototype only. TTC and risk estimates are "
-    "heuristic and have not been validated for real-world "
-    "navigation. Do not use as a replacement for a white cane "
-    "or guide dog."
+    "TTC and risk classifications are heuristic estimates. "
+    "They have not been validated for real-world collision "
+    "prediction or navigation."
 )
